@@ -119,3 +119,8 @@ The `config/settings.go` keeps a singleton `Config` struct with the config that 
 ## License
 
 This software is released under MIT license. Remember that this gives you all freedom except for slapping your name on it.
+
+
+
+>NOTE: working on WTerm which will use this as reference 
+> All credits to the OG ppl who made whatscli and thanks for the base (i was planning to make something like this but i was going to start from scratch) [this really helped!]
