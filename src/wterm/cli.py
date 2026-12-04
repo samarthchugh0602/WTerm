@@ -1,0 +1,334 @@
+"""Command line entry point: wterm | login | logout | status | --version | --help."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from wterm import __version__
+from wterm.backend.bridge import Bridge, BridgeError, BridgeSetupError, build_command
+from wterm.backend.events import Event
+from wterm.config import (
+    app_dir,
+    config_path,
+    ensure_dirs,
+    find_bridge_dir,
+    find_node,
+    load_config,
+    session_dir,
+    setup_logging,
+)
+
+LOGIN_TIMEOUT = 300  # seconds to wait for the QR scan
+
+
+def _enable_windows_console() -> bool:
+    """UTF-8 output and ANSI escape processing for CMD/PowerShell. Returns True if ANSI works."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except (AttributeError, ValueError):
+        pass
+    if sys.platform != "win32":
+        return sys.stdout.isatty()
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.SetConsoleOutputCP(65001)
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+    return False
+
+
+class _Session:
+    """Starts the real bridge and collects its state events (used by login/logout/status)."""
+
+    def __init__(self, on_qr=None) -> None:
+        self.state = "starting"
+        self.me: dict | None = None
+        self.detail = ""
+        self.fatal: str | None = None
+        self.failed: str | None = None
+        self.on_qr = on_qr
+        self._changed = asyncio.Event()
+        self.bridge: Bridge | None = None
+
+    def _on_event(self, ev: Event) -> None:
+        d = ev.data
+        if ev.name == "state":
+            self.state = str(d.get("state"))
+            self.detail = str(d.get("detail") or "")
+            if isinstance(d.get("me"), dict):
+                self.me = d["me"]
+        elif ev.name == "qr" and self.on_qr:
+            self.on_qr(str(d.get("text") or ""))
+        elif ev.name == "fatal":
+            self.fatal = str(d.get("error") or "unknown error")
+        elif ev.name == "bridge" and d.get("state") == "failed":
+            self.failed = str(d.get("error") or "bridge failed")
+        self._changed.set()
+
+    async def start(self) -> None:
+        command, env, cwd = build_command(load_config())
+        self.bridge = Bridge(command, env=env, cwd=cwd, on_event=self._on_event, auto_restart=False)
+        await self.bridge.start()
+
+    async def wait_for(self, states: set[str], timeout: float) -> str | None:
+        """Wait until state in `states`; None on timeout/fatal."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.state in states:
+                return self.state
+            if self.fatal or self.failed:
+                return None
+            self._changed.clear()
+            try:
+                await asyncio.wait_for(self._changed.wait(), 1.0)
+            except TimeoutError:
+                pass
+        return None
+
+    async def stop(self) -> None:
+        if self.bridge:
+            await self.bridge.stop()
+
+
+def _err(msg: str) -> None:
+    print(f"wterm: {msg}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- login
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    vt = _enable_windows_console()
+    ensure_dirs()
+    setup_logging()
+    return asyncio.run(_login(vt))
+
+
+async def _login(vt: bool) -> int:
+    drawn = {"lines": 0}
+
+    def show_qr(text: str) -> None:
+        lines = text.rstrip("\n").splitlines()
+        if vt and drawn["lines"]:
+            sys.stdout.write(f"\x1b[{drawn['lines']}A\x1b[J")  # redraw in place instead of scrolling
+        print("\n".join(lines))
+        print("\nScan this code with your phone. It refreshes automatically; Ctrl+C cancels.")
+        drawn["lines"] = len(lines) + 2
+        sys.stdout.flush()
+
+    sess = _Session(on_qr=show_qr)
+    print("WTerm login (unofficial WhatsApp Web client; not affiliated with WhatsApp/Meta)")
+    try:
+        await sess.start()
+    except BridgeSetupError as exc:
+        _err(str(exc))
+        return 1
+    print("Starting WhatsApp Web (first start can take up to a minute)…\n")
+    print("On your phone:  WhatsApp ▸ Settings ▸ Linked devices ▸ Link a device, then scan the QR code below.\n")
+    try:
+        result = await sess.wait_for({"ready"}, LOGIN_TIMEOUT)
+        if result == "ready":
+            who = sess.me or {}
+            print(f"\n✔ Linked as {who.get('name') or 'your account'} (+{who.get('number', '?')}). "
+                  "Session saved; run `wterm` to open the app.")
+            return 0
+        if sess.fatal or sess.failed:
+            _err(sess.fatal or sess.failed or "bridge error")
+            if sess.fatal and any(w in sess.fatal.lower() for w in ("chrome", "browser", "executable")):
+                _err("Browser launch failed. Run `npx puppeteer browsers install chrome` inside the 'whatsapp' folder, "
+                     "or set browser_path in config.ini (Edge/Chrome).")
+            return 1
+        _err(f"Timed out after {LOGIN_TIMEOUT}s without a successful scan.")
+        return 1
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        print("\nCancelled.")
+        return 130
+    finally:
+        await sess.stop()
+
+
+# ---------------------------------------------------------------- logout
+
+
+def _remove_session() -> bool:
+    d = session_dir()
+    if not d.exists():
+        return True
+    for attempt in range(5):  # Windows may hold file locks for a moment after Chrome exits
+        try:
+            shutil.rmtree(d)
+            d.mkdir(parents=True, exist_ok=True)
+            return True
+        except OSError:
+            time.sleep(0.6 * (attempt + 1))
+    return False
+
+
+def cmd_logout(args: argparse.Namespace) -> int:
+    _enable_windows_console()
+    ensure_dirs()
+    setup_logging()
+    if not any(session_dir().iterdir()):
+        print("No saved WhatsApp session found. Nothing to do.")
+        return 0
+    if not args.yes:
+        ans = input("Log out and delete the local WhatsApp session? You will need to scan a QR code again. [y/N] ")
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return 1
+    unlinked = asyncio.run(_logout_via_bridge())
+    removed = _remove_session()
+    if unlinked:
+        print("✔ Logged out: this device was unlinked from your WhatsApp account.")
+    else:
+        print("! Could not reach WhatsApp to unlink this device. Remove 'WTerm' under WhatsApp ▸ Linked devices "
+              "on your phone to be sure.")
+    if removed:
+        print("✔ Local session data deleted.")
+        return 0
+    _err(f"could not delete {session_dir()}; close any Chrome/Edge processes and delete it manually.")
+    return 1
+
+
+async def _logout_via_bridge() -> bool:
+    sess = _Session()
+    try:
+        await sess.start()
+        print("Connecting to WhatsApp to unlink this device…")
+        state = await sess.wait_for({"ready", "qr"}, 90)
+        if state == "ready" and sess.bridge:
+            await sess.bridge.request("logout", timeout=30)
+            return True
+        return False
+    except (BridgeError, OSError) as exc:
+        _err(str(exc))
+        return False
+    finally:
+        await sess.stop()
+
+
+# ---------------------------------------------------------------- status
+
+
+def _node_version(node: str) -> str:
+    try:
+        return subprocess.run([node, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    _enable_windows_console()
+    ok = True
+    print(f"WTerm {__version__}  (unofficial WhatsApp Web client)")
+    print(f"Python        {sys.version.split()[0]}")
+    node = find_node()
+    if node:
+        print(f"Node.js       {_node_version(node)}  ({node})")
+    else:
+        ok = False
+        print("Node.js       NOT FOUND - install Node.js 18+ from https://nodejs.org")
+    bridge_dir = find_bridge_dir()
+    if bridge_dir:
+        deps = (bridge_dir / "node_modules" / "whatsapp-web.js").exists()
+        print(f"Bridge        {bridge_dir}")
+        print(f"Bridge deps   {'installed' if deps else 'MISSING - run: npm install  (in the bridge folder)'}")
+        ok = ok and deps
+    else:
+        ok = False
+        print("Bridge        NOT FOUND (set WTERM_BRIDGE_DIR or install from the source checkout)")
+    print(f"Data folder   {app_dir()}")
+    print(f"Config file   {config_path()}  ({'present' if config_path().exists() else 'defaults'})")
+    sd = session_dir()
+    has_session = sd.exists() and any(sd.iterdir())
+    print(f"Session       {'saved locally (sensitive - protect this folder)' if has_session else 'none - run `wterm login`'}")
+    if not args.live:
+        print("\nUse `wterm status --live` to also check the connection to WhatsApp (starts the bridge).")
+        return 0 if ok else 1
+    if not (node and bridge_dir):
+        return 1
+    return asyncio.run(_live_status(has_session))
+
+
+async def _live_status(has_session: bool) -> int:
+    ensure_dirs()
+    setup_logging()
+    sess = _Session()
+    try:
+        await sess.start()
+    except BridgeSetupError as exc:
+        _err(str(exc))
+        return 1
+    try:
+        print("\nChecking connection (can take up to a minute)…")
+        state = await sess.wait_for({"ready", "qr", "auth_failure"}, 90)
+        if state == "ready":
+            who = sess.me or {}
+            print(f"Connection    ONLINE as {who.get('name') or '?'} (+{who.get('number', '?')})")
+            return 0
+        if state in ("qr", "auth_failure"):
+            print("Connection    LOGIN REQUIRED - the saved session is missing or expired. Run `wterm login`.")
+            return 2
+        print(f"Connection    UNAVAILABLE ({sess.fatal or sess.failed or 'timed out'})")
+        return 1
+    finally:
+        await sess.stop()
+
+
+# ---------------------------------------------------------------- main
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    _enable_windows_console()
+    ensure_dirs()
+    setup_logging()
+    from wterm.app import WTermApp  # imported lazily: keeps `wterm --help` fast
+
+    WTermApp().run()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wterm",
+        description="WTerm - a WhatsApp-style terminal client. UNOFFICIAL: it uses the WhatsApp Web protocol through "
+                    "whatsapp-web.js and is not affiliated with or endorsed by WhatsApp/Meta. Run without arguments "
+                    "to open the interactive interface.",
+    )
+    p.add_argument("--version", action="version", version=f"wterm {__version__}")
+    sub = p.add_subparsers(dest="command", metavar="{login,logout,status}")
+    sub.add_parser("login", help="link your WhatsApp account by scanning a QR code").set_defaults(func=cmd_login)
+    lo = sub.add_parser("logout", help="unlink this device and delete the local session")
+    lo.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    lo.set_defaults(func=cmd_logout)
+    st = sub.add_parser("status", help="show environment and session information")
+    st.add_argument("--live", action="store_true", help="also connect to WhatsApp to verify the session")
+    st.set_defaults(func=cmd_status)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    func = getattr(args, "func", cmd_run)
+    try:
+        return int(func(args) or 0)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wterm"
+version = "0.1.0"
+description = "WTerm - an unofficial WhatsApp terminal client (Textual TUI + whatsapp-web.js bridge)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["textual>=8.2.8,<9"]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.0", "pytest-asyncio>=1.0"]
+
+[project.scripts]
+wterm = "wterm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["integration: spawns real subprocesses / needs optional external setup"]

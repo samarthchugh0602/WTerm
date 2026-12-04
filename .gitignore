@@ -1,0 +1,20 @@
+# WTerm / WhatsApp session data -- NEVER commit
+.wterm-session/
+.wwebjs_auth/
+.wwebjs_cache/
+session/
+*.session
+config.ini
+wterm.log
+
+# Node
+node_modules/
+
+# Python
+__pycache__/
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+build/
+dist/
