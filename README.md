@@ -1,4 +1,4 @@
-# WTerm
+# WTerm (UNDER BUILDING......)
 
 A WhatsApp-style messaging client that runs inside Windows CMD and PowerShell (and works on macOS/Linux terminals too).
 
