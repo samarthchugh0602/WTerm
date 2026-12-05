@@ -9,7 +9,11 @@ function mkMsg(o) {
 }
 
 class Client extends EventEmitter {
-  constructor(opts) { super(); this.opts = opts; global.__stubClient = this; }
+  constructor(opts) {
+    super(); this.opts = opts; global.__stubClient = this;
+    const ep = (opts && opts.puppeteer && opts.puppeteer.executablePath) || '';
+    process.stderr.write('[stub] executable=' + require('path').basename(ep) + '\n');   // basename: long paths are redacted in logs
+  }
   async initialize() {
     const mode = process.env.STUB_MODE || 'normal';
     if (mode === 'nobrowser') throw new Error('Could not find Chrome (ver. 1)');

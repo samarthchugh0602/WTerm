@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,21 +7,70 @@ name = "wterm"
 version = "0.1.0"
 description = "WTerm - an unofficial WhatsApp terminal client (Textual TUI + whatsapp-web.js bridge)"
 readme = "README.md"
-license = { text = "MIT" }
+# SPDX expression + license-files (PEP 639); the old `license = { text = ... }` table is deprecated.
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["whatsapp", "terminal", "tui", "textual"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Chat",
+]
 dependencies = ["textual>=8.2.8,<9"]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.0", "pytest-asyncio>=1.0"]
+# Everything the test-suite needs. Install with:  pip install -e ".[dev]"
+dev = [
+    "pytest>=9.0",
+    "pytest-asyncio>=1.0",
+    "pytest-timeout>=2.3",
+]
 
 [project.scripts]
 wterm = "wterm.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+# The Node bridge lives in ./whatsapp (kept as a top-level folder so it can be used straight from a
+# checkout). It is also mapped into the package as `wterm.bridge_js` so wheels/sdists ship its sources;
+# `wterm setup` then copies them to a writable folder and runs npm there. node_modules is never shipped.
+[tool.setuptools]
+packages = [
+    "wterm",
+    "wterm.backend",
+    "wterm.ui",
+    "wterm.ui.screens",
+    "wterm.ui.widgets",
+    "wterm.bridge_js",
+]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"wterm.bridge_js" = "whatsapp"
+
+[tool.setuptools.package-data]
+"wterm.bridge_js" = ["bridge.js", "browser-check.js", "package.json", "package-lock.json", ".npmrc"]
 
 [tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+# Tests run against ./src even if the package is not installed, so a bare `pytest` still imports wterm.
+pythonpath = ["src", "."]
+# Fail early with a clear message (instead of silent 'unknown config option' warnings) when pytest runs
+# in an environment without the async plugin, e.g. a global pytest outside the project's virtualenv.
+required_plugins = "pytest-asyncio>=1.0 pytest-timeout>=2.3"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-testpaths = ["tests"]
-markers = ["integration: spawns real subprocesses / needs optional external setup"]
+timeout = 180
+timeout_method = "thread"
+addopts = "-ra"
+markers = [
+    "integration: spawns real subprocesses / needs Node and the bridge's npm packages",
+]

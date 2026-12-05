@@ -72,6 +72,7 @@ class Config:
     chat_limit: int = 200               # max conversations fetched
     browser_path: str = ""              # optional Chrome/Edge executable for puppeteer
     ascii_icons: bool = False           # use plain ASCII for ticks/dots (old consoles)
+    system_browser_fallback: bool = True  # use an installed Chrome/Edge if Puppeteer's Chrome is missing
     # [ui]
     sidebar_width: int = 34
     # [colors]
@@ -96,7 +97,7 @@ class Config:
         return self
 
 
-_BOOLS = ("notifications", "use_terminal_bell", "ascii_icons")
+_BOOLS = ("notifications", "use_terminal_bell", "ascii_icons", "system_browser_fallback")
 _INTS = ("notification_timeout", "backlog_messages", "chat_limit", "sidebar_width")
 _STRS_GENERAL = ("browser_path",)
 _COLORS = ("accent", "background", "panel", "incoming", "outgoing", "text", "muted")
@@ -145,6 +146,7 @@ def save_config(cfg: Config, path: Path | None = None) -> Path:
         "chat_limit": str(cfg.chat_limit),
         "browser_path": cfg.browser_path,
         "ascii_icons": str(cfg.ascii_icons).lower(),
+        "system_browser_fallback": str(cfg.system_browser_fallback).lower(),
     }
     parser["ui"] = {"sidebar_width": str(cfg.sidebar_width)}
     parser["colors"] = {name: getattr(cfg, name) for name in _COLORS}
@@ -157,19 +159,74 @@ def save_config(cfg: Config, path: Path | None = None) -> Path:
 # ---------------------------------------------------------------- bridge discovery
 
 
-def find_bridge_dir() -> Path | None:
-    """Locate the folder containing bridge.js (WTERM_BRIDGE_DIR, else repo-relative)."""
+def app_bridge_dir() -> Path:
+    """Where `wterm setup` installs the Node bridge (writable, survives pip upgrades)."""
+    return app_dir() / "bridge"
+
+
+def bridge_dir_candidates() -> list[Path]:
+    """Places that may contain bridge.js, in priority order."""
+    here = Path(__file__).resolve().parent
+    out: list[Path] = []
     env = os.environ.get("WTERM_BRIDGE_DIR")
-    candidates = [Path(env).expanduser()] if env else []
-    candidates.append(Path(__file__).resolve().parents[2] / "whatsapp")
-    for c in candidates:
-        if (c / "bridge.js").is_file():
+    if env:
+        out.append(Path(env).expanduser())
+    checkout = here.parents[1]
+    if (checkout / "pyproject.toml").is_file():  # only a real source checkout / editable install, not site-packages
+        out.append(checkout / "whatsapp")
+    out.append(app_bridge_dir())               # created by `wterm setup`
+    out.append(here / "bridge_js")             # sources shipped inside a regular (wheel) install
+    return out
+
+
+def bridge_has_deps(bridge_dir: Path) -> bool:
+    return (bridge_dir / "node_modules" / "whatsapp-web.js").is_dir()
+
+
+def find_bridge_dir() -> Path | None:
+    """An explicit WTERM_BRIDGE_DIR always wins. Otherwise the first candidate whose npm dependencies
+    are installed; failing that the first that has bridge.js at all (so the caller can say exactly what
+    is missing). None if there is no bridge.js anywhere."""
+    env = os.environ.get("WTERM_BRIDGE_DIR")
+    if env and (Path(env).expanduser() / "bridge.js").is_file():
+        return Path(env).expanduser()
+    present = [c for c in bridge_dir_candidates() if (c / "bridge.js").is_file()]
+    for c in present:
+        if bridge_has_deps(c):
             return c
-    return None
+    return present[0] if present else None
 
 
 def find_node() -> str | None:
     return shutil.which("node")
+
+
+def find_npm() -> str | None:
+    """On Windows this resolves to npm.cmd."""
+    return shutil.which("npm")
+
+
+def system_browser_candidates() -> list[Path]:
+    """Chrome/Edge installs worth trying when Puppeteer's bundled Chrome is not available."""
+    if sys.platform == "win32":
+        roots = [os.environ.get(v) for v in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+        rels = ["Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"]
+        return [Path(root) / rel for rel in rels for root in roots if root]
+    if sys.platform == "darwin":
+        return [Path(p) for p in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        )]
+    names = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge")
+    return [Path(found) for n in names if (found := shutil.which(n))]
+
+
+def find_system_browser() -> Path | None:
+    for c in system_browser_candidates():
+        if c.is_file():
+            return c
+    return None
 
 
 # ---------------------------------------------------------------- logging

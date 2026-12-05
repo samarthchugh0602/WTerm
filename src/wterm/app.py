@@ -31,9 +31,8 @@ log = logging.getLogger("wterm.app")
 
 BROWSER_HINT = (
     "Chrome/Chromium could not be started by the bridge.\n"
-    "Fix: in the 'whatsapp' folder run  npx puppeteer browsers install chrome\n"
-    "or set browser_path in config.ini to Chrome/Edge (e.g. "
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe)."
+    "Fix: quit and run  wterm setup  (installs Chrome for the bridge), or in the bridge folder run\n"
+    "npm run install-browser, or set browser_path in config.ini to your Chrome/Edge."
 )
 
 
@@ -182,6 +181,8 @@ class WTermApp(App[None]):
             self._on_fatal(d)
         elif name == "bridge":
             await self._on_bridge_state(d)
+        elif name == "browser":
+            self._on_browser(d)
         elif name == "protocol_error":
             log.warning("bridge reported a protocol error")
 
@@ -225,6 +226,12 @@ class WTermApp(App[None]):
             cs = self.chat_screen
             if cs:
                 cs.chat_list.focus()
+
+    def _on_browser(self, d: dict[str, Any]) -> None:
+        if d.get("source") == "system":
+            self.notify(f"Puppeteer's Chrome is not installed, so the bridge is using {d.get('path')}. "
+                        "Run `wterm setup` to install the recommended browser.",
+                        title="Using system browser", severity="warning", timeout=12, markup=False)
 
     def _on_fatal(self, d: dict[str, Any]) -> None:
         code, err = d.get("code"), str(d.get("error") or "unknown error")

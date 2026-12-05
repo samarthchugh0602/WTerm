@@ -424,7 +424,7 @@ async def test_missing_browser_fatal_shows_actionable_hint():
         await boot(pilot, app, be, ready=False)
         be.push("fatal", code="browser_launch_failed", error="Could not find Chrome")
         await settle(app, pilot)
-        assert "puppeteer browsers install chrome" in app.empty_reason()
+        assert "wterm setup" in app.empty_reason() and "install-browser" in app.empty_reason()
 
 
 async def test_setup_error_when_node_missing(monkeypatch):

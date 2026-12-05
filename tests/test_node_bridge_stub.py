@@ -2,7 +2,9 @@
 whatsapp-web.js. This catches bugs in our JavaScript; it does not prove the real library or a real
 WhatsApp account behave the same way. For live verification follow README 'Live verification'."""
 import asyncio
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -17,9 +19,11 @@ pytestmark = [pytest.mark.integration,
 HOOK = str(Path(__file__).parent / "node_stub" / "hook.js")
 
 
-def make(mode="normal", events=None):
+def make(mode="normal", events=None, extra_env=None):
     d = find_bridge_dir()
-    return Bridge(["node", "-r", HOOK, str(d / "bridge.js")], env={"STUB_MODE": mode, "WTERM_SESSION_DIR": "/tmp/unused"},
+    env = {"STUB_MODE": mode, "WTERM_SESSION_DIR": os.path.join(tempfile.gettempdir(), "wterm-stub-unused")}
+    env.update(extra_env or {})
+    return Bridge([shutil.which("node"), "-r", HOOK, str(d / "bridge.js")], env=env,
                   cwd=d, on_event=(events.append if events is not None else None), auto_restart=False)
 
 
@@ -163,5 +167,68 @@ async def test_non_json_input_gets_protocol_error_not_a_crash():
         await b._proc.stdin.drain()
         assert await until(lambda: any(e.name == "protocol_error" for e in events))
         assert (await b.request("status", timeout=5))["state"] == "ready"
+    finally:
+        await b.stop()
+
+
+# ---------------------------------------------------------------- which browser does the bridge launch?
+# These pin PUPPETEER_EXECUTABLE_PATH so the result does not depend on whether *this machine* has Chrome.
+
+def browser_events(events):
+    return [e.data for e in events if e.name == "browser"]
+
+
+async def run_until_browser(b, events):
+    await b.start()
+    assert await until(lambda: browser_events(events) and "ready" in states(events))
+
+
+async def test_bundled_chrome_missing_uses_system_fallback_and_says_so(tmp_path):
+    fallback = tmp_path / "chrome-fallback.exe"
+    fallback.write_text("x")
+    events = []
+    b = make(events=events, extra_env={"PUPPETEER_EXECUTABLE_PATH": str(tmp_path / "no-such-chrome"),
+                                       "WTERM_FALLBACK_BROWSER": str(fallback)})
+    try:
+        await run_until_browser(b, events)
+        assert browser_events(events)[0] == {"source": "system", "path": str(fallback)}
+        assert any("executable=chrome-fallback.exe" in line for line in b.stderr_tail)
+    finally:
+        await b.stop()
+
+
+async def test_bundled_chrome_is_preferred_over_fallback(tmp_path):
+    bundled, fallback = tmp_path / "bundled", tmp_path / "fallback"
+    bundled.write_text("x")
+    fallback.write_text("x")
+    events = []
+    b = make(events=events, extra_env={"PUPPETEER_EXECUTABLE_PATH": str(bundled), "WTERM_FALLBACK_BROWSER": str(fallback)})
+    try:
+        await run_until_browser(b, events)
+        assert browser_events(events)[0]["source"] == "bundled"
+        assert any("executable=" in line and "fallback" not in line for line in b.stderr_tail)
+    finally:
+        await b.stop()
+
+
+async def test_explicit_browser_path_beats_everything(tmp_path):
+    chosen = tmp_path / "mine"
+    chosen.write_text("x")
+    events = []
+    b = make(events=events, extra_env={"WTERM_BROWSER_PATH": str(chosen), "WTERM_FALLBACK_BROWSER": str(chosen) + "-other"})
+    try:
+        await run_until_browser(b, events)
+        assert browser_events(events)[0] == {"source": "configured", "path": str(chosen)}
+    finally:
+        await b.stop()
+
+
+async def test_no_browser_anywhere_is_reported_as_none(tmp_path):
+    events = []
+    b = make(events=events, extra_env={"PUPPETEER_EXECUTABLE_PATH": str(tmp_path / "missing"),
+                                       "WTERM_FALLBACK_BROWSER": str(tmp_path / "also-missing")})
+    try:
+        await run_until_browser(b, events)
+        assert browser_events(events)[0] == {"source": "none", "path": None}
     finally:
         await b.stop()

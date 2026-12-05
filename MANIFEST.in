@@ -1,0 +1,6 @@
+include LICENSE README.md pyproject.toml .gitattributes
+recursive-include docs *.md
+recursive-include scripts *.ps1 *.sh
+recursive-include tests *.py *.js
+recursive-include whatsapp *.js *.json .npmrc
+prune whatsapp/node_modules

@@ -25,72 +25,106 @@ A WhatsApp-style messaging client that runs inside Windows CMD and PowerShell (a
 
 ## Status: what is and is not verified
 
-Be aware of this before relying on it. The project was built and tested in a Linux sandbox with no WhatsApp account,
-no phone and no Windows machine.
+Be aware of this before relying on it. WTerm was built and tested in a Linux sandbox (Python 3.12 and 3.14.6) with
+no WhatsApp account and no phone. A first round of Windows testing (PowerShell 5.1, Python 3.14.2) found the
+packaging/test-setup problems that this version fixes; those fixes themselves have **not** been re-run on Windows.
 
-| Verified here | How |
+| Verified on Linux | How |
 |---|---|
-| Python UI, store, config, models, JSON-lines protocol, CLI | 100+ automated tests (`pytest`) |
+| Python UI, store, config, models, JSON-lines protocol, CLI, `wterm setup` logic | automated tests (`pytest`), Python 3.12 and 3.14.6 |
 | Python ⇄ Node subprocess handling: framing, 3 MB lines, timeouts, crashes + restart with back-off, garbage output, protocol mismatch, no restart loop on a missing browser | integration tests against a **fake** bridge |
-| `bridge.js` command handlers, serialisation, event filtering, QR rendering, graceful exit | integration tests against a **stub** of whatsapp-web.js |
-| Real TUI in a pseudo-terminal, real `bridge.js`, real subprocess pipe, clean quit with no leftover process | `tests/test_e2e_pty.py` (library stubbed) |
+| `bridge.js` command handlers, serialisation, event filtering, QR rendering, browser selection, graceful exit | integration tests against a **stub** of whatsapp-web.js |
+| Real TUI + real `bridge.js` + real pipe, clean quit, no leftover process | `test_e2e_headless.py` (cross-platform) and `test_e2e_pty.py` (POSIX), library stubbed |
 | Real `bridge.js` + real whatsapp-web.js fail cleanly when no browser exists | run manually |
+| Wheel/sdist contents; a non-editable install in a fresh venv works with `wterm setup` | built and installed in a clean venv |
 
 | **Not verified (you must check)** | |
 |---|---|
-| Real QR linking, real chats, history, sending, receiving, session persistence | needs your phone — see *Live verification* |
+| Real QR linking, real chats, history, sending, receiving, session persistence | needs your phone: see *Live verification* |
 | Windows CMD / PowerShell / Windows Terminal rendering and keyboard behaviour | needs Windows |
-| Python 3.14 | tested on 3.12; Textual 8.2.8 lists 3.14 support, and the code uses nothing version-specific |
-| The Windows-only code paths (UTF-8/ANSI console setup, `taskkill` tree kill, `CREATE_NO_WINDOW`) | written defensively, never executed |
+| Windows-only code: console UTF-8/ANSI setup + restore (`ConsoleGuard`), `taskkill` tree kill, `CREATE_NO_WINDOW`, `npm.cmd` handling in `wterm setup`, `scripts/dev-setup.ps1` | logic is unit-tested against fakes; never executed on Windows |
+| Chrome download via `npm run install-browser` / `wterm setup` | the command is real and runs, but the sandbox cannot reach the download servers |
+| Using Edge/Chrome as the bridge's browser | detection is tested; launching WhatsApp Web with it is not |
 
 whatsapp-web.js is reverse-engineered and breaks whenever WhatsApp changes its web client. If login or messaging
-suddenly stops working, update the library (`npm update whatsapp-web.js` in `whatsapp/`) and check its issue tracker.
+suddenly stops working, update the library (`npm update whatsapp-web.js` in the bridge folder) and check its issue
+tracker.
 
 ## Requirements
 
 * Windows 10/11 (or macOS/Linux)
-* Python 3.11+ (written to be 3.14-compatible)
-* Node.js 18+ (<https://nodejs.org>)
-* A Chromium-based browser for the bridge: puppeteer downloads Chrome on `npm install` (~150 MB),
-  **or** point WTerm at the Microsoft Edge/Chrome you already have (see below).
-* A terminal with UTF-8 and a font that has box-drawing characters: **Windows Terminal** is recommended; classic
-  `cmd.exe` works but legacy raster fonts render poorly.
+* Python 3.11+ (tested on 3.12 and 3.14)
+* Node.js 18+ with npm (<https://nodejs.org>); open a **new** terminal after installing it
+* A Chromium browser for the bridge: `wterm setup` installs Chrome for it (~150 MB), or WTerm falls back to an
+  installed Chrome/Edge (see *Browser* below)
+* Use a real console: **Windows Terminal**, `cmd.exe` or the PowerShell console. The PowerShell **ISE** is not supported.
 
-Pinned/checked versions: Textual 8.2.8, whatsapp-web.js 1.34.8 (puppeteer 24.38, Node ≥ 18), qrcode-terminal 0.12.0.
+Pinned versions: Textual 8.2.8, whatsapp-web.js 1.34.8 (Puppeteer 24.38, Node ≥ 18), qrcode-terminal 0.12.0.
 
 ## Install
 
-PowerShell or CMD, from the project folder:
+### Windows (PowerShell or CMD), from the project folder
 
 ```bat
-python -m venv .venv
-.venv\Scripts\activate            :: PowerShell: .venv\Scripts\Activate.ps1
-pip install -e .
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m wterm setup
+```
 
+`wterm setup` copies the Node bridge to `%APPDATA%\wterm\bridge`, runs `npm ci` there and then installs Chrome
+for it. Then use the app (the `wterm.exe` launcher is in `.venv\Scripts`):
+
+```bat
+.\.venv\Scripts\wterm.exe login
+.\.venv\Scripts\wterm.exe
+```
+
+**Calling `.venv\Scripts\python.exe` directly is deliberate.** `Activate.ps1` is blocked by PowerShell's default
+execution policy on many machines ("running scripts is disabled on this system"), and a global `pytest`/`wterm` from
+another Python will not see this project's packages. If you prefer activation: `cmd` users run
+`.venv\Scripts\activate.bat`; PowerShell users first run
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` (affects only that window).
+
+### Developers (tests included)
+
+```bat
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 cd whatsapp
-npm install
+npm.cmd ci
+npm.cmd run install-browser
 cd ..
+.\.venv\Scripts\python.exe -m pytest
 ```
 
-Install in editable mode (`-e`): the Node bridge lives in the `whatsapp/` folder next to `src/`, and WTerm locates it
-relative to the source tree (or via `WTERM_BRIDGE_DIR`).
+or all of it in one go: `powershell -ExecutionPolicy Bypass -File scripts\dev-setup.ps1` (macOS/Linux:
+`sh scripts/dev-setup.sh`). Use `npm.cmd` rather than `npm` in PowerShell: the `npm.ps1` shim hits the same
+execution-policy block.
 
-**Use Edge instead of downloading Chrome** (optional): create `%APPDATA%\wterm\config.ini` with
+From a checkout, WTerm uses `whatsapp/` in place if its packages are installed there; otherwise the copy made by
+`wterm setup`. A regular (non-editable) `pip install` works too: the bridge sources ship inside the wheel and
+`wterm setup` installs them. Re-run `wterm setup` after upgrading WTerm.
 
-```ini
-[general]
-browser_path = C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe
-```
+### Browser
 
-and skip the download with `set PUPPETEER_SKIP_DOWNLOAD=true` before `npm install`. (Edge is Chromium, but this
-combination is untested.)
+The bridge drives a Chromium browser through Puppeteer. Preference order:
+
+1. `browser_path` in `config.ini` (or env `WTERM_BROWSER_PATH`), if set
+2. Puppeteer's own Chrome, installed by `wterm setup` / `npm run install-browser`
+3. an installed Google Chrome, then Microsoft Edge, found automatically (WTerm tells you in a notification when this
+   happens; disable with `system_browser_fallback = false`)
+
+`wterm status` shows which one will be used. Why the download is a separate explicit step: Puppeteer normally
+fetches Chrome from an npm *postinstall script*, and some setups block dependency install scripts. `wterm setup`
+installs packages with that script disabled and then downloads Chrome via `puppeteer browsers install chrome`,
+which does not depend on any lifecycle script.
 
 ## Use
 
 ```bat
+wterm setup        :: install the Node bridge packages + Chrome (run once)
 wterm login        :: shows a QR code; scan it with your phone
 wterm              :: opens the full interface
-wterm status       :: environment + session info   (add --live to test the connection)
+wterm status       :: environment, browser + session info   (add --live to test the connection)
 wterm logout       :: unlink this device and delete the local session
 wterm --version
 wterm --help
@@ -146,6 +180,7 @@ backlog_messages = 50      ; messages loaded per chat / per "older" request
 chat_limit = 200
 browser_path =
 ascii_icons = false        ; ASCII ticks for consoles that cannot render ✓
+system_browser_fallback = true  ; use an installed Chrome/Edge if Puppeteer's Chrome is missing
 
 [ui]
 sidebar_width = 34
@@ -171,6 +206,9 @@ muted = #8696a0
   names, no session data. The raw QR pairing payload is never forwarded from the bridge or logged; long token-like
   strings from the bridge's stderr are redacted before logging.
 * Media is **never downloaded automatically**; attachments are shown as labels such as `[Photo]` or `[Voice message]`.
+* The bridge's npm packages are pinned and locked; `npm audit` findings are analysed in
+  [docs/dependency-audit.md](docs/dependency-audit.md) (short version: the install-time-only Puppeteer advisories
+  are not fixed by forcing a downgrade of whatsapp-web.js).
 * Never commit the session folder. `.gitignore` excludes the usual locations.
 * `wterm logout` unlinks the device via WhatsApp and deletes the local session. If WTerm cannot reach WhatsApp, remove
   the device under *Linked devices* on your phone as well.
@@ -181,7 +219,8 @@ muted = #8696a0
 src/wterm/
   cli.py            wterm / login / logout / status
   app.py            controller: bridge events -> ChatStore -> widgets; user actions -> bridge requests
-  config.py         paths, INI config, logging
+  config.py         paths, INI config, bridge/browser discovery, logging
+  installer.py      `wterm setup`: copy bridge, npm ci, browser install/check
   format.py         timestamps, truncation, tick icons
   backend/
     models.py       Message, Chat, Contact, Ack, ConnectionState
@@ -192,9 +231,13 @@ src/wterm/
     styles.py       dark/green theme (colours from config)
     screens/        chat_screen, login_screen, settings_screen, dialogs
     widgets/        chat_list, message_list, message_composer, status_bar
-whatsapp/
+whatsapp/            (also shipped in wheels as wterm.bridge_js)
   bridge.js         whatsapp-web.js <-> JSON lines
-tests/              unit, UI (headless Textual), integration (subprocess), e2e pty
+  browser-check.js  where does Puppeteer expect Chrome?
+  .npmrc            omit=optional (see docs/dependency-audit.md)
+tests/              unit, UI (headless Textual), integration (subprocess), e2e (headless + pty)
+scripts/            dev-setup.ps1 / dev-setup.sh
+docs/               dependency-audit.md
 ```
 
 The UI never touches the subprocess: it reads the `ChatStore` and asks `app.py` to act. The Node side never touches
@@ -233,15 +276,35 @@ No code was copied.
 ## Tests
 
 ```bat
-pip install -e ".[dev]"
-pytest -m "not integration"      :: unit + headless UI tests
-pytest -m integration            :: subprocess / stub / pty tests (need Node + bridge deps)
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest                       :: everything
+.\.venv\Scripts\python.exe -m pytest -m "not integration"  :: fast unit + headless-UI tests only
+.\.venv\Scripts\python.exe -m pytest -m integration        :: subprocess / stub / end-to-end tests
 ```
 
-Integration tests use a fake bridge and a stubbed library. **They do not prove live WhatsApp works.**
+`[dev]` installs everything the suite needs (`pytest`, `pytest-asyncio`, `pytest-timeout`); a test checks that the
+tests import nothing undeclared. Tests run against `src/` even if the package is not installed, and a short
+header at the top of the run prints which Python, which `wterm` and which Node are in use.
+POSIX-only tests (`test_e2e_pty.py`: needs `fcntl`/`pty`) are skipped on Windows; `test_e2e_headless.py` covers the
+same ground there. Integration tests are skipped automatically if Node or the bridge packages are missing.
+They use a fake bridge and a stubbed library: **they do not prove live WhatsApp works.**
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `No module named pytest` | Dev extras not installed. `pip install -e ".[dev]"` (plain `pip install -e .` does not include test tools). |
+| `Missing required plugins: pytest-asyncio…` or `WTerm's tests need its development dependencies` | A global `pytest` from another Python is running. Use `.venv\Scripts\python.exe -m pytest`. |
+| `No module named 'wterm'` / many collection errors | Same cause: wrong interpreter. |
+| `running scripts is disabled on this system` | PowerShell execution policy. Call `.venv\Scripts\python.exe` directly, use `npm.cmd`, or `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`. |
+| npm says a Puppeteer `postinstall` was blocked/ignored | Your npm/pnpm setup blocks dependency install scripts (check `npm config get ignore-scripts`). Harmless here: run `wterm setup` or `npm run install-browser`, which fetch Chrome without needing that script. |
+| `Chrome … could not be started` / status says `NONE FOUND` | Run `wterm setup`. Chrome is downloaded from `storage.googleapis.com`: allow that host in your firewall/proxy (or set `HTTPS_PROXY`). Or set `browser_path` to Chrome/Edge. |
+| `npm audit` reports vulnerabilities | See [docs/dependency-audit.md](docs/dependency-audit.md). Do not run `npm audit fix --force`. |
+| QR looks inverted / will not scan | Use a dark terminal theme; enlarge the window. |
 
 ## Live verification checklist (do this on Windows with your phone)
 
+0. `wterm setup` finishes, and `wterm status` shows Node, bridge packages and a browser as OK.
 1. `wterm status --live` → reports login required (no session yet).
 2. `wterm login` → QR appears in CMD *and* PowerShell; scan it; "Linked as …" appears.
 3. `wterm` → your real chats appear with correct names, previews, times and unread counts.

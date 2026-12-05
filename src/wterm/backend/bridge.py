@@ -32,7 +32,7 @@ from wterm.backend.events import (
     decode_line,
     encode_request,
 )
-from wterm.config import Config, find_bridge_dir, find_node, session_dir
+from wterm.config import Config, bridge_has_deps, find_bridge_dir, find_node, find_system_browser, session_dir
 
 log = logging.getLogger("wterm.bridge")
 
@@ -74,15 +74,15 @@ def build_command(config: Config) -> tuple[list[str], dict[str, str], Path]:
     """Return (argv, env overrides, cwd) for the real WhatsApp bridge."""
     node = find_node()
     if not node:
-        raise BridgeSetupError("Node.js was not found on PATH. Install Node.js 18+ from https://nodejs.org")
+        raise BridgeSetupError("Node.js was not found on PATH. Install Node.js 18+ from https://nodejs.org, "
+                               "then open a NEW terminal window.")
     bridge_dir = find_bridge_dir()
     if not bridge_dir:
-        raise BridgeSetupError(
-            "bridge.js not found. Install WTerm from its source checkout (pip install -e .) "
-            "or set WTERM_BRIDGE_DIR to the 'whatsapp' folder."
-        )
-    if not (bridge_dir / "node_modules" / "whatsapp-web.js").exists():
-        raise BridgeSetupError(f"Bridge dependencies are missing. Run:  cd \"{bridge_dir}\"  &&  npm install")
+        raise BridgeSetupError("bridge.js was not found. Run `wterm setup`, or set WTERM_BRIDGE_DIR to the "
+                               "folder that contains bridge.js.")
+    if not bridge_has_deps(bridge_dir):
+        raise BridgeSetupError(f"The bridge's npm packages are not installed in {bridge_dir}. "
+                               "Run `wterm setup` (or `npm ci` in that folder).")
     env = {
         "WTERM_SESSION_DIR": str(session_dir()),
         "WTERM_CHAT_LIMIT": str(config.chat_limit),
@@ -90,6 +90,10 @@ def build_command(config: Config) -> tuple[list[str], dict[str, str], Path]:
     browser = os.environ.get("WTERM_BROWSER_PATH") or config.browser_path
     if browser:
         env["WTERM_BROWSER_PATH"] = browser
+    elif config.system_browser_fallback:
+        fallback = find_system_browser()
+        if fallback:
+            env["WTERM_FALLBACK_BROWSER"] = str(fallback)
     return [node, str(bridge_dir / "bridge.js")], env, bridge_dir
 
 

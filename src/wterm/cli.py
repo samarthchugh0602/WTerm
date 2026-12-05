@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
+import ctypes
+import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -13,12 +17,17 @@ from pathlib import Path
 from wterm import __version__
 from wterm.backend.bridge import Bridge, BridgeError, BridgeSetupError, build_command
 from wterm.backend.events import Event
+from wterm import installer
 from wterm.config import (
+    app_bridge_dir,
     app_dir,
+    bridge_has_deps,
     config_path,
     ensure_dirs,
     find_bridge_dir,
     find_node,
+    find_npm,
+    find_system_browser,
     load_config,
     session_dir,
     setup_logging,
@@ -27,27 +36,89 @@ from wterm.config import (
 LOGIN_TIMEOUT = 300  # seconds to wait for the QR scan
 
 
-def _enable_windows_console() -> bool:
-    """UTF-8 output and ANSI escape processing for CMD/PowerShell. Returns True if ANSI works."""
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-    except (AttributeError, ValueError):
-        pass
-    if sys.platform != "win32":
-        return sys.stdout.isatty()
-    try:
-        import ctypes
+def _load_kernel32():
+    """kernel32 with explicit signatures (64-bit-safe HANDLEs). Windows only."""
+    from ctypes import wintypes
 
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        kernel32.SetConsoleOutputCP(65001)
-        handle = kernel32.GetStdHandle(-11)
-        mode = ctypes.c_ulong()
-        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
-    except Exception:
-        pass
-    return False
+    k = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    k.GetStdHandle.argtypes = [wintypes.DWORD]
+    k.GetStdHandle.restype = wintypes.HANDLE
+    k.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k.GetConsoleMode.restype = wintypes.BOOL
+    k.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.SetConsoleMode.restype = wintypes.BOOL
+    k.GetConsoleOutputCP.argtypes = []
+    k.GetConsoleOutputCP.restype = wintypes.UINT
+    k.SetConsoleOutputCP.argtypes = [wintypes.UINT]
+    k.SetConsoleOutputCP.restype = wintypes.BOOL
+    return k
+
+
+class ConsoleGuard:
+    """UTF-8 output and ANSI escape processing for CMD/PowerShell, undone again at exit so that
+    running wterm does not leave the user's console in a different code page / mode."""
+
+    STD_OUTPUT_HANDLE = -11
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+
+    def __init__(self, kernel32=None, platform: str | None = None) -> None:
+        self._k = kernel32
+        self._platform = platform or sys.platform
+        self._enabled = False
+        self.vt_ok = False
+        self._orig_cp: int | None = None
+        self._orig_mode: int | None = None
+        self._handle = None
+
+    def enable(self) -> bool:
+        """Idempotent. Returns True if ANSI escape sequences can be used on stdout."""
+        if self._enabled:
+            return self.vt_ok
+        self._enabled = True
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+            except (AttributeError, ValueError, OSError):
+                pass
+        if self._platform != "win32":
+            self.vt_ok = bool(sys.stdout.isatty())
+            return self.vt_ok
+        try:
+            k = self._k or _load_kernel32()
+            self._k = k
+            cp = k.GetConsoleOutputCP()
+            if cp and cp != 65001 and k.SetConsoleOutputCP(65001):
+                self._orig_cp = int(cp)
+            handle = k.GetStdHandle(self.STD_OUTPUT_HANDLE & 0xFFFFFFFF)
+            if handle and handle != -1:
+                mode = ctypes.c_ulong()
+                if k.GetConsoleMode(handle, ctypes.byref(mode)):  # fails when stdout is redirected: no VT then
+                    if k.SetConsoleMode(handle, mode.value | self.ENABLE_VIRTUAL_TERMINAL_PROCESSING):
+                        self._handle, self._orig_mode, self.vt_ok = handle, int(mode.value), True
+        except Exception:  # never let console tweaking stop the app
+            pass
+        return self.vt_ok
+
+    def restore(self) -> None:
+        k = self._k
+        if k is None:
+            return
+        try:
+            if self._orig_mode is not None and self._handle is not None:
+                k.SetConsoleMode(self._handle, self._orig_mode)
+            if self._orig_cp is not None:
+                k.SetConsoleOutputCP(self._orig_cp)
+        except Exception:
+            pass
+        finally:
+            self._orig_mode = self._orig_cp = None
+
+
+_CONSOLE = ConsoleGuard()
+
+
+def _enable_windows_console() -> bool:
+    return _CONSOLE.enable()
 
 
 class _Session:
@@ -163,13 +234,30 @@ async def _login(vt: bool) -> int:
 # ---------------------------------------------------------------- logout
 
 
+def _make_rm_handler():
+    def handler(func, path, _exc):
+        """Chrome profiles can contain read-only files (a problem on Windows): clear the flag and retry once."""
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+
+    return handler
+
+
+def _rmtree(path: Path) -> None:
+    handler = _make_rm_handler()
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=handler)
+    else:
+        shutil.rmtree(path, onerror=handler)
+
+
 def _remove_session() -> bool:
     d = session_dir()
     if not d.exists():
         return True
     for attempt in range(5):  # Windows may hold file locks for a moment after Chrome exits
         try:
-            shutil.rmtree(d)
+            _rmtree(d)
             d.mkdir(parents=True, exist_ok=True)
             return True
         except OSError:
@@ -230,26 +318,51 @@ def _node_version(node: str) -> str:
         return "unknown"
 
 
+def _browser_report(bridge_dir: Path | None) -> tuple[str, bool]:
+    """(one-line description, usable?) for the browser the bridge would launch."""
+    cfg = load_config()
+    configured = os.environ.get("WTERM_BROWSER_PATH") or cfg.browser_path
+    if configured:
+        ok = Path(configured).is_file()
+        return (f"configured: {configured}" + ("" if ok else "  <- FILE NOT FOUND, fix browser_path in config.ini"), ok)
+    if bridge_dir is None or not bridge_has_deps(bridge_dir):
+        return ("unknown until the bridge packages are installed (run `wterm setup`)", False)
+    st = installer.check_browser(bridge_dir)
+    if st is not None and st.exists:
+        return (f"Puppeteer Chrome found: {st.executable_path}", True)
+    system = find_system_browser() if cfg.system_browser_fallback else None
+    if system:
+        return (f"Puppeteer Chrome NOT installed; will fall back to system browser: {system}", True)
+    where = st.executable_path if st is not None and st.executable_path else "its cache folder"
+    return (f"NONE FOUND (Puppeteer expects Chrome at {where}). Run `wterm setup`, or in {bridge_dir}: "
+            "npm run install-browser", False)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     _enable_windows_console()
     ok = True
     print(f"WTerm {__version__}  (unofficial WhatsApp Web client)")
-    print(f"Python        {sys.version.split()[0]}")
+    print(f"Python        {sys.version.split()[0]}  ({sys.executable})")
     node = find_node()
     if node:
         print(f"Node.js       {_node_version(node)}  ({node})")
     else:
         ok = False
-        print("Node.js       NOT FOUND - install Node.js 18+ from https://nodejs.org")
+        print("Node.js       NOT FOUND - install Node.js 18+ from https://nodejs.org (then open a new terminal)")
+    npm = find_npm()
+    print(f"npm           {npm or 'NOT FOUND (comes with Node.js)'}")
     bridge_dir = find_bridge_dir()
     if bridge_dir:
-        deps = (bridge_dir / "node_modules" / "whatsapp-web.js").exists()
+        deps = bridge_has_deps(bridge_dir)
         print(f"Bridge        {bridge_dir}")
-        print(f"Bridge deps   {'installed' if deps else 'MISSING - run: npm install  (in the bridge folder)'}")
+        print(f"Bridge deps   {'installed' if deps else 'MISSING - run: wterm setup'}")
         ok = ok and deps
     else:
         ok = False
-        print("Bridge        NOT FOUND (set WTERM_BRIDGE_DIR or install from the source checkout)")
+        print("Bridge        NOT FOUND - run `wterm setup` (or set WTERM_BRIDGE_DIR)")
+    text, usable = _browser_report(bridge_dir)
+    print(f"Browser       {text}")
+    ok = ok and usable
     print(f"Data folder   {app_dir()}")
     print(f"Config file   {config_path()}  ({'present' if config_path().exists() else 'defaults'})")
     sd = session_dir()
@@ -258,7 +371,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not args.live:
         print("\nUse `wterm status --live` to also check the connection to WhatsApp (starts the bridge).")
         return 0 if ok else 1
-    if not (node and bridge_dir):
+    if not (node and bridge_dir and bridge_has_deps(bridge_dir)):
         return 1
     return asyncio.run(_live_status(has_session))
 
@@ -288,6 +401,56 @@ async def _live_status(has_session: bool) -> int:
         await sess.stop()
 
 
+# ---------------------------------------------------------------- setup
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Install the Node bridge's packages (into %APPDATA%\\wterm\\bridge) and a browser for it."""
+    _enable_windows_console()
+    ensure_dirs()
+    node, npm = find_node(), find_npm()
+    if not node or not npm:
+        _err("Node.js/npm not found on PATH. Install Node.js 18+ from https://nodejs.org, then open a NEW terminal.")
+        return 1
+    major = installer.node_major(node)
+    if major is not None and major < 18:
+        _err(f"Node.js {major} is too old; version 18 or newer is required.")
+        return 1
+    src = installer.source_bridge_dir()
+    if src is None:
+        _err("Could not find the bridge sources (bridge.js). Reinstall WTerm, or set WTERM_BRIDGE_DIR.")
+        return 1
+    dest = app_bridge_dir()
+    print(f"[1/3] Copying the WhatsApp bridge to {dest}")
+    print("      copied: " + ", ".join(installer.copy_bridge(src, dest)))
+    print("[2/3] Installing the bridge's npm packages (browser download is a separate step)")
+    if installer.install_deps(dest, npm) != 0 or not bridge_has_deps(dest):
+        _err("npm could not install the bridge packages. Check your network/proxy, then run `wterm setup` again. "
+             f"To investigate by hand: cd \"{dest}\" && npm ci")
+        return 1
+    print("      Note: npm may print advisories about Puppeteer's download tooling. They are analysed in\n"
+          "      docs/dependency-audit.md; do NOT run `npm audit fix --force` (it would downgrade whatsapp-web.js).")
+    if args.skip_browser:
+        print("[3/3] Skipped browser installation (--skip-browser).")
+    else:
+        text, usable = _browser_report(dest)
+        if usable:
+            print(f"[3/3] Browser already available - nothing to download.\n      {text}")
+        else:
+            print("[3/3] Installing Chrome for the bridge with Puppeteer (about 150 MB)...")
+            rc = installer.install_browser(dest, npm)
+            text, usable = _browser_report(dest)
+            if rc != 0 or not usable:
+                _err("The Chrome download failed or was blocked. Options:\n"
+                     f"  - retry by hand:   cd \"{dest}\" && npm run install-browser\n"
+                     "  - or use the Chrome/Edge you already have: set browser_path in "
+                     f"{config_path()}\n  - behind a proxy: set HTTPS_PROXY first")
+                return 1
+            print(f"      {text}")
+    print("\nSetup complete. Next: `wterm login` to link your WhatsApp account, then `wterm`.")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -309,11 +472,14 @@ def build_parser() -> argparse.ArgumentParser:
                     "to open the interactive interface.",
     )
     p.add_argument("--version", action="version", version=f"wterm {__version__}")
-    sub = p.add_subparsers(dest="command", metavar="{login,logout,status}")
+    sub = p.add_subparsers(dest="command", metavar="{setup,login,logout,status}")
     sub.add_parser("login", help="link your WhatsApp account by scanning a QR code").set_defaults(func=cmd_login)
     lo = sub.add_parser("logout", help="unlink this device and delete the local session")
     lo.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     lo.set_defaults(func=cmd_logout)
+    su = sub.add_parser("setup", help="install the Node bridge packages and a browser for it")
+    su.add_argument("--skip-browser", action="store_true", help="do not download Chrome")
+    su.set_defaults(func=cmd_setup)
     st = sub.add_parser("status", help="show environment and session information")
     st.add_argument("--live", action="store_true", help="also connect to WhatsApp to verify the session")
     st.set_defaults(func=cmd_status)
@@ -321,6 +487,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _enable_windows_console()          # before ANY output, including --help
+    atexit.register(_CONSOLE.restore)  # give the user's console its code page / mode back
     parser = build_parser()
     args = parser.parse_args(argv)
     func = getattr(args, "func", cmd_run)

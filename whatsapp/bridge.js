@@ -11,6 +11,7 @@
  * raw QR payload / session data are never written anywhere.
  */
 
+const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 
@@ -26,6 +27,8 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const PROTOCOL = 1;
 const SESSION_DIR = process.env.WTERM_SESSION_DIR || path.join(process.cwd(), '.wterm-session');
 const BROWSER_PATH = process.env.WTERM_BROWSER_PATH || undefined;
+// A system Chrome/Edge found by the Python side; only used if Puppeteer's bundled Chrome is missing.
+const FALLBACK_BROWSER = process.env.WTERM_FALLBACK_BROWSER || undefined;
 const CHAT_LIMIT = parseInt(process.env.WTERM_CHAT_LIMIT || '200', 10);
 const SKIP_TYPES = new Set(['e2e_notification', 'notification_template', 'protocol', 'call_log', 'broadcast_notification']);
 
@@ -203,12 +206,24 @@ async function handleLine(line) {
 
 // ---------- WhatsApp client ----------
 
+// Decide which browser to launch. Never guesses silently: the choice is reported as a 'browser' event.
+function resolveBrowser() {
+  if (BROWSER_PATH) return { source: 'configured', path: BROWSER_PATH };
+  let bundled = null;
+  try { bundled = require('puppeteer').executablePath(); } catch (e) { bundled = null; }
+  if (bundled && fs.existsSync(bundled)) return { source: 'bundled', path: null };
+  if (FALLBACK_BROWSER && fs.existsSync(FALLBACK_BROWSER)) return { source: 'system', path: FALLBACK_BROWSER };
+  return { source: 'none', path: null };
+}
+
 function buildClient() {
   const puppeteer = {
     headless: true,
     args: ['--disable-gpu', '--no-first-run', '--disable-dev-shm-usage'],
   };
-  if (BROWSER_PATH) puppeteer.executablePath = BROWSER_PATH;
+  const browser = resolveBrowser();
+  if (browser.path) puppeteer.executablePath = browser.path;
+  emit('browser', { source: browser.source, path: browser.path });
   return new Client({
     authStrategy: new LocalAuth({ clientId: 'wterm', dataPath: SESSION_DIR }),
     puppeteer,
@@ -269,11 +284,19 @@ async function restartClient() {
   try { await startClient(); } catch (e) { emit('fatal', { error: String(e && e.message || e), code: 'restart_failed' }); }
 }
 
+function flushStdout() {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, 1000);          // never hang if the reader is gone
+    try { writeOut('', () => { clearTimeout(t); resolve(); }); } catch (e) { clearTimeout(t); resolve(); }
+  });
+}
+
 async function gracefulExit(code) {
   if (shuttingDown) return;
   shuttingDown = true;
   const killer = setTimeout(() => process.exit(code), 8000);
   try { if (client) await client.destroy(); } catch (e) { /* ignore */ }
+  await flushStdout();
   clearTimeout(killer);
   process.exit(code);
 }

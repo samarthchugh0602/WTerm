@@ -2,9 +2,19 @@
 Python<->Node subprocess pipe and the real bridge.js - with whatsapp-web.js replaced by the test stub.
 
 Proves the pieces are wired together and shut down cleanly. It does NOT prove live WhatsApp works.
+Windows has no pty/fcntl/termios, so this module is skipped there; test_e2e_headless.py is the
+cross-platform equivalent and runs on Windows too.
 """
-import fcntl
-import os
+import sys
+
+import pytest
+
+if sys.platform == "win32":
+    pytest.skip("POSIX pty test (needs fcntl/termios); see test_e2e_headless.py for the Windows-capable one",
+                allow_module_level=True)
+
+import fcntl  # noqa: E402
+import os  # noqa: E402
 import re
 import select
 import shutil
@@ -21,16 +31,20 @@ pty = pytest.importorskip("pty")
 pytestmark = [pytest.mark.integration,
               pytest.mark.skipif(sys.platform == "win32" or not shutil.which("node"), reason="needs POSIX pty and node")]
 HOOK = Path(__file__).parent / "node_stub" / "hook.js"
+SRC = Path(__file__).resolve().parents[1] / "src"
 ANSI = re.compile(rb"\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]")
 
 
 def test_tui_with_real_bridge_process_and_stubbed_library(tmp_path):
     env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", WTERM_HOME=str(tmp_path / "home"),
-               NODE_OPTIONS=f"-r {HOOK}")
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.execvpe(sys.executable, [sys.executable, "-m", "wterm"], env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+               NODE_OPTIONS=f'-r "{HOOK}"',                                   # quoted: paths may contain spaces
+               PYTHONPATH=os.pathsep.join(filter(None, [str(SRC), os.environ.get("PYTHONPATH", "")])))
+    # openpty + Popen instead of pty.fork(): fork() in a multi-threaded process is deprecated in Python 3.14
+    fd, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+    proc = subprocess.Popen([sys.executable, "-m", "wterm"], stdin=slave, stdout=slave, stderr=slave,
+                            env=env, start_new_session=True, close_fds=True)
+    os.close(slave)
     buf = bytearray()
 
     def pump(sec):
@@ -68,15 +82,10 @@ def test_tui_with_real_bridge_process_and_stubbed_library(tmp_path):
         assert "Quit WTerm?" in text()
         os.write(fd, b"y")
         pump(4)
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if not done:
-            time.sleep(3)
-            done, status = os.waitpid(pid, os.WNOHANG)
-        assert done and os.waitstatus_to_exitcode(status) == 0
+        assert proc.wait(timeout=10) == 0
         time.sleep(1.5)
         assert node_pids() == []
     finally:
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
+        if proc.poll() is None:
+            proc.kill()
+        os.close(fd)
